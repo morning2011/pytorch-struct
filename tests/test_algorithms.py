@@ -411,6 +411,70 @@ def test_non_proj(model_test, semiring, data):
     print(marginals.sum(1))
 
 
+@pytest.mark.parametrize("multi_root", [True, False])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_non_proj_batched_lengths(multi_root, dtype):
+    """
+    A sentence batched with a longer one must get exactly the partition and
+    marginals it would get on its own.
+
+    The batched result has to be independent of the longest sentence in the
+    batch (here up to six padded positions) and of the batch's shape. Sparse
+    padding gradients and zero padding marginals are part of the contract.
+    """
+    torch.manual_seed(0)
+    lengths = torch.tensor([2, 4, 6])
+    batch, N = lengths.shape[0], 6
+    vals = (torch.randn(batch, N, N, dtype=dtype) * 3.0).requires_grad_(True)
+
+    part = deptree_part(vals, multi_root, lengths=lengths)
+    grad = torch.autograd.grad(part.sum(), vals)[0]
+    marg = deptree_nonproj(vals.detach(), multi_root, lengths=lengths)
+
+    padding = torch.zeros(batch, N, dtype=torch.bool)
+    for b in range(batch):
+        padding[b, int(lengths[b]) :] = True
+    pad_mask = padding.unsqueeze(2) | padding.unsqueeze(1)
+
+    # Padding arcs never carry gradient or marginal mass.
+    assert (grad.masked_select(pad_mask) == 0).all()
+    assert (marg.masked_select(pad_mask) == 0).all()
+
+    for b in range(batch):
+        length = int(lengths[b])
+        solo_vals = vals.detach()[b : b + 1, :length, :length].clone()
+        solo_part = deptree_part(solo_vals, multi_root)[0]
+        solo_marg = deptree_nonproj(solo_vals, multi_root)[0]
+        # Partition matches the sentence computed on its own to a billionth.
+        assert torch.isclose(part[b], solo_part, rtol=1e-9, atol=1e-9)
+        # Marginals on valid arcs match, and sum to the sentence length
+        # (up to the small eps regularizer used by the matrix-tree theorem).
+        assert torch.isclose(
+            marg[b, :length, :length], solo_marg, rtol=1e-4, atol=1e-5
+        ).all()
+        assert torch.isclose(
+            marg[b, :length, :length].sum(), lengths[b].to(dtype), rtol=1e-2, atol=1e-2
+        ).all()
+
+
+@pytest.mark.parametrize("multi_root", [True, False])
+def test_non_proj_large_finite_scores(multi_root):
+    """Large finite arc scores still yield a finite, padding-invariant partition."""
+    torch.manual_seed(0)
+    scale = 300.0
+    vals = torch.full((2, 4, 4), scale, dtype=torch.float64)
+    vals = vals + torch.randn_like(vals)
+    lengths = torch.tensor([2, 4])
+
+    part = deptree_part(vals, multi_root, lengths=lengths)
+    assert torch.isfinite(part).all()
+
+    for b in range(2):
+        length = int(lengths[b])
+        solo = deptree_part(vals[b : b + 1, :length, :length], multi_root)[0]
+        assert torch.isclose(part[b], solo, rtol=1e-9, atol=1e-9)
+
+
 #     # assert(False)
 #     # vals, _ = model._rand()
 #     # struct = model(MaxSemiring)

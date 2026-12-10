@@ -189,35 +189,127 @@ class DepTree(_Struct):
         return labels, None
 
 
-def deptree_part(arc_scores, multi_root, lengths=None, eps=1e-5):
-    if lengths is not None:
-        batch, N, N = arc_scores.shape
-        x = torch.arange(N, device=arc_scores.device).expand(batch, N)
-        if not torch.is_tensor(lengths):
-            lengths = torch.tensor(lengths, device=arc_scores.device)
-        lengths = lengths.unsqueeze(1)
-        x = x < lengths
-        det_offset = torch.diag_embed((~x).float())
-        x = x.unsqueeze(2).expand(-1, -1, N)
-        mask = torch.transpose(x, 1, 2) * x
-        mask = mask.float()
-        mask[mask == 0] = float("-inf")
-        mask[mask == 1] = 0
-        arc_scores = arc_scores + mask
-    input = arc_scores
-    eye = torch.eye(input.shape[1], device=input.device)
-    laplacian = input.exp() + eps
-    lap = laplacian.masked_fill(eye != 0, 0)
-    lap = -lap + torch.diag_embed(lap.sum(1), offset=0, dim1=-2, dim2=-1)
-    if lengths is not None:
-        lap += det_offset
+def _deptree_mask(arc_scores, lengths, eps):
+    """
+    Validate inputs and build the length mask for the matrix-tree functions.
 
-    if multi_root:
-        rss = torch.diagonal(input, 0, -2, -1).exp()  # root selection scores
-        lap = lap + torch.diag_embed(rss, offset=0, dim1=-2, dim2=-1)
+    Sentences are padded so that entries that do not belong to a sentence are
+    flagged in *valid*. The returned *scores* are the exponentiated, shifted
+    arc scores: subtracting a per-sentence constant (the largest valid score,
+    clamped to be non-negative) keeps the exponentiation finite for large but
+    finite scores. The same constant scales *eps* so that the Laplacian is
+    exactly ``exp(-shift)`` times the unshifted one; adding ``length * shift``
+    to the log-determinant therefore recovers the unshifted partition exactly.
+
+    Returns:
+        scores, valid, present, lengths, shift, eps
+    """
+    batch, N, N2 = arc_scores.shape
+    assert N == N2, "Non-square potentials"
+    device = arc_scores.device
+    if lengths is None:
+        lengths = torch.full((batch,), N, dtype=torch.long, device=device)
+    elif torch.is_tensor(lengths):
+        lengths = lengths.to(device=device, dtype=torch.long).reshape(-1)
     else:
-        lap[:, 0] = torch.diagonal(input, 0, -2, -1).exp()
-    return lap.logdet()
+        lengths = torch.tensor(list(lengths), dtype=torch.long, device=device)
+    assert lengths.shape[0] == batch, "Lengths must be a per-batch vector"
+    assert int(lengths.min()) >= 0, "Lengths must be non-negative"
+    assert int(lengths.max()) <= N, "Length longer than N"
+
+    # present[b, i] is True iff token i belongs to sentence b.
+    present = torch.arange(N, device=device).unsqueeze(0) < lengths.unsqueeze(1)
+    # valid[b, i, j] is True iff both endpoints belong to the sentence.
+    valid = present.unsqueeze(2) & present.unsqueeze(1)
+
+    masked = arc_scores.masked_fill(~valid, float("-inf"))
+    # The amax over -inf padding selects the same value as the sentence's own
+    # block, so the shift -- and thus each sentence's arithmetic -- does not
+    # depend on how the batch is padded. Shift down only when the largest
+    # finite score is positive; this keeps exp() finite for large but finite
+    # scores while leaving the arithmetic (and eps scale) untouched when all
+    # scores are at most zero. It is detached because a common scale does not
+    # change arc marginals.
+    shift = masked.amax(dim=(-2, -1))
+    shift = torch.where(torch.isfinite(shift), shift, torch.zeros_like(shift))
+    shift = shift.clamp(min=0.0).detach()
+
+    scores = torch.exp(masked - shift.view(batch, 1, 1))
+    scores = torch.where(valid, scores, torch.zeros_like(scores))
+    # Scale the epsilon regularizer by the same factor so the Laplacian is
+    # exactly exp(-shift) times the unshifted one, preserving the relative
+    # regularizer; length * shift added back gives the unshifted partition.
+    eps = eps * torch.exp(-shift)
+    return scores, valid, present, lengths, shift, eps
+
+
+def _length_groups(lengths):
+    """
+    Split a per-batch length vector into groups of equal length.
+
+    Every sentence within a group has the same native matrix size, so the
+    batched linear algebra over that group is bitwise identical to running the
+    sentence on its own. No padding is ever fed to the determinant or inverse.
+    """
+    groups = []
+    for length in lengths.unique(sorted=True).tolist():
+        index = (lengths == length).nonzero(as_tuple=True)[0]
+        groups.append((int(length), index))
+    return groups
+
+
+def _deptree_native_laplacian(scores, eps, length, multi_root):
+    """
+    Build the matrix-tree Laplacian for a group of equal-length sentences.
+
+    Only the sentence's own ``length x length`` block is used, following the
+    original library convention (column degree, root scores on the diagonal or
+    in row 0 for the single-root case).
+    """
+    sub = scores[..., :length, :length]
+    eye = torch.eye(length, dtype=torch.bool, device=scores.device)
+    lap = sub + eps.view(-1, 1, 1)
+    lap = lap.masked_fill(eye, 0)
+    lap = -lap + torch.diag_embed(lap.sum(1), offset=0, dim1=-2, dim2=-1)
+    roots = torch.diagonal(sub, 0, -2, -1)  # exp(root selection scores)
+    if multi_root:
+        lap = lap + torch.diag_embed(roots, offset=0, dim1=-2, dim2=-1)
+    else:
+        lap = torch.cat([roots.unsqueeze(1), lap[:, 1:]], dim=1)
+    return lap, roots, sub
+
+
+def _deptree_pad(block, N):
+    "Place a G x L x L block in the top-left corner of a G x N x N matrix."
+    G, L, _ = block.shape
+    block = torch.cat(
+        [block, torch.zeros(G, N - L, L, dtype=block.dtype, device=block.device)], dim=1
+    )
+    block = torch.cat(
+        [block, torch.zeros(G, N, N - L, dtype=block.dtype, device=block.device)], dim=2
+    )
+    return block
+
+
+def deptree_part(arc_scores, multi_root, lengths=None, eps=1e-5):
+    if arc_scores.dim() != 3:
+        raise ValueError("potentials must have dim of 3 (unlabeled)")
+    scores, valid, present, lengths, shift, eps = _deptree_mask(arc_scores, lengths, eps)
+    batch, N, _ = scores.shape
+    output = torch.zeros(batch, dtype=scores.dtype, device=scores.device)
+    for length, index in _length_groups(lengths):
+        if length == 0:
+            value = torch.zeros(index.shape[0], dtype=scores.dtype, device=scores.device)
+        else:
+            lap, _, _ = _deptree_native_laplacian(
+                scores.index_select(0, index),
+                eps.index_select(0, index),
+                length,
+                multi_root,
+            )
+            value = torch.linalg.slogdet(lap)[1]
+        output = output.index_put((index,), value)
+    return output + lengths.to(scores.dtype) * shift
 
 
 def deptree_nonproj(arc_scores, multi_root, lengths=None, eps=1e-5):
@@ -238,65 +330,43 @@ def deptree_nonproj(arc_scores, multi_root, lengths=None, eps=1e-5):
     Returns:
          arc_marginals : b x N x N.
     """
-    if lengths is not None:
-        batch, N, N = arc_scores.shape
-        x = torch.arange(N, device=arc_scores.device).expand(batch, N)
-        if not torch.is_tensor(lengths):
-            lengths = torch.tensor(lengths, device=arc_scores.device)
-        lengths = lengths.unsqueeze(1)
-        x = x < lengths
-        det_offset = torch.diag_embed((~x).float())
-        x = x.unsqueeze(2).expand(-1, -1, N)
-        mask = torch.transpose(x, 1, 2) * x
-        mask = mask.float()
-        mask[mask == 0] = float("-inf")
-        mask[mask == 1] = 0
-        arc_scores = arc_scores + mask
-
-    input = arc_scores
-    eye = torch.eye(input.shape[1], device=input.device)
-    laplacian = input.exp() + eps
-    lap = laplacian.masked_fill(eye != 0, 0)
-    lap = -lap + torch.diag_embed(lap.sum(1), offset=0, dim1=-2, dim2=-1)
-    if lengths is not None:
-        lap += det_offset
-
-    if multi_root:
-        rss = torch.diagonal(input, 0, -2, -1).exp()  # root selection scores
-        lap = lap + torch.diag_embed(rss, offset=0, dim1=-2, dim2=-1)
+    if arc_scores.dim() != 3:
+        raise ValueError("potentials must have dim of 3 (unlabeled)")
+    scores, valid, present, lengths, shift, eps = _deptree_mask(arc_scores, lengths, eps)
+    batch, N, _ = scores.shape
+    output = torch.zeros(batch, N, N, dtype=scores.dtype, device=scores.device)
+    for length, index in _length_groups(lengths):
+        if length == 0:
+            continue
+        lap, roots, sub = _deptree_native_laplacian(
+            scores.index_select(0, index),
+            eps.index_select(0, index),
+            length,
+            multi_root,
+        )
         inv_laplacian = lap.inverse()
+        inv_transposed = inv_laplacian.transpose(1, 2)
         factor = (
             torch.diagonal(inv_laplacian, 0, -2, -1)
             .unsqueeze(2)
-            .expand_as(input)
+            .expand_as(sub)
             .transpose(1, 2)
         )
-        term1 = input.exp().mul(factor).clone()
-        term2 = input.exp().mul(inv_laplacian.transpose(1, 2)).clone()
-        output = term1 - term2
-        roots_output = (
-            torch.diagonal(input, 0, -2, -1)
-            .exp()
-            .mul(torch.diagonal(inv_laplacian.transpose(1, 2), 0, -2, -1))
-        )
-    else:
-        lap[:, 0] = torch.diagonal(input, 0, -2, -1).exp()
-        inv_laplacian = lap.inverse()
-        factor = (
-            torch.diagonal(inv_laplacian, 0, -2, -1)
-            .unsqueeze(2)
-            .expand_as(input)
-            .transpose(1, 2)
-        )
-        term1 = input.exp().mul(factor).clone()
-        term2 = input.exp().mul(inv_laplacian.transpose(1, 2)).clone()
-        term1[:, :, 0] = 0
-        term2[:, 0] = 0
-        output = term1 - term2
-        roots_output = (
-            torch.diagonal(input, 0, -2, -1)
-            .exp()
-            .mul(inv_laplacian.transpose(1, 2)[:, 0])
-        )
-    output = output + torch.diag_embed(roots_output, 0, -2, -1)
-    return output
+        term1 = sub.mul(factor)
+        term2 = sub.mul(inv_transposed)
+        if multi_root:
+            block = term1 - term2
+            roots_output = roots * torch.diagonal(inv_transposed, 0, -2, -1)
+        else:
+            # Arcs into the root (column 0) and arcs out of the root (row 0) are
+            # accounted for by the root scores below.
+            term1 = term1.clone()
+            term1[:, :, 0] = 0
+            term2 = term2.clone()
+            term2[:, 0] = 0
+            block = term1 - term2
+            roots_output = roots * inv_transposed[:, 0]
+        block = block + torch.diag_embed(roots_output, 0, -2, -1)
+        output = output.index_put((index,), _deptree_pad(block, N))
+    # Padded arcs carry no probability mass and must have zero gradient.
+    return torch.where(valid, output, torch.zeros_like(output))
