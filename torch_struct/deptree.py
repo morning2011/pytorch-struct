@@ -1,6 +1,8 @@
 import torch
 from .helpers import _Struct, Chart
 
+_NEG_INF = float("-inf")
+
 
 def convert(logits):
     "move root arcs from diagonal"
@@ -300,3 +302,265 @@ def deptree_nonproj(arc_scores, multi_root, lengths=None, eps=1e-5):
         )
     output = output + torch.diag_embed(roots_output, 0, -2, -1)
     return output
+
+
+def _edmonds_max_parent(weights, root):
+    """
+    Chu-Liu/Edmonds algorithm for a maximum-weight directed arborescence.
+
+    Given a dense weight matrix ``weights`` with ``weights[u][v]`` the score of
+    the directed edge ``u -> v`` (``-inf`` for absent/self edges) and a root
+    vertex ``root`` that has no incoming edge, return ``parent`` where
+    ``parent[v] = u`` selects the edge ``u -> v`` for every ``v != root`` and
+    ``parent[root] = -1``. The selected edges form the globally optimal
+    out-arborescence rooted at ``root``.
+
+    Ties are resolved deterministically: among equal-weight incoming edges the
+    smallest source index is chosen, and contracted parallel edges keep the
+    lexicographically smallest original endpoints. The result therefore does
+    not depend on iteration order or batch placement.
+
+    The recursion uses Python ``float`` (double precision) arithmetic.
+    """
+    k = len(weights)
+    best_u = [-1] * k
+    best_w = [_NEG_INF] * k
+    for v in range(k):
+        if v == root:
+            continue
+        bu, bw = -1, _NEG_INF
+        for u in range(k):
+            if u == v:
+                continue
+            w = weights[u][v]
+            if w != w or w == _NEG_INF:  # NaN or absent (-inf) edge
+                continue
+            if bu == -1 or w > bw or (w == bw and u < bu):
+                bu, bw = u, w
+        best_u[v], best_w[v] = bu, bw
+
+    # Find the directed cycles in the greedy parent map v -> best_u[v].
+    color = [0] * k  # 0 = unvisited, 1 = on current path, 2 = finished
+    cycles = []
+    for start in range(k):
+        if start == root or color[start] != 0 or best_u[start] == -1:
+            continue
+        path = []
+        position = {}
+        cur = start
+        while cur != root and cur != -1 and color[cur] == 0:
+            color[cur] = 1
+            position[cur] = len(path)
+            path.append(cur)
+            cur = best_u[cur]
+        if cur != root and cur != -1 and color[cur] == 1 and cur in position:
+            cycles.append(path[position[cur] :])
+        for node in path:
+            color[node] = 2
+
+    if not cycles:
+        return best_u
+
+    # Contract every cycle into a single super-node. New node ordering puts
+    # the root first, then one super-node per cycle, then untouched vertices.
+    new_index = {}
+    kind = []  # each entry: ("root",) / ("cycle", cycle_nodes) / ("node", old)
+    root_new = 0
+    new_index[root] = 0
+    kind.append(("root",))
+    for cycle in cycles:
+        ni = len(kind)
+        kind.append(("cycle", cycle))
+        for v in cycle:
+            new_index[v] = ni
+    for v in range(k):
+        if v == root or v in new_index:
+            continue
+        ni = len(kind)
+        kind.append(("node", v))
+        new_index[v] = ni
+
+    k2 = len(kind)
+    contracted = [[_NEG_INF] * k2 for _ in range(k2)]
+    provenance = [[None] * k2 for _ in range(k2)]
+    for u in range(k):
+        for v in range(k):
+            w = weights[u][v]
+            if w != w or w == _NEG_INF or u == v:
+                continue
+            u2, v2 = new_index[u], new_index[v]
+            if u2 == v2:
+                # Edges internal to one contracted component are dropped; the
+                # cycle's own selected edges are restored during expansion.
+                continue
+            if kind[v2][0] == "cycle":
+                # Entering a cycle: the contracted edge score is the original
+                # score minus the selected cycle edge into the same member.
+                candidate_w = w - best_w[v]
+            else:
+                candidate_w = w
+            current = contracted[u2][v2]
+            candidate_key = (-candidate_w, u, v)
+            if provenance[u2][v2] is None:
+                contracted[u2][v2] = candidate_w
+                provenance[u2][v2] = (u, v)
+            else:
+                pu, pv = provenance[u2][v2]
+                incumbent_key = (-current, pu, pv)
+                if candidate_key < incumbent_key:
+                    contracted[u2][v2] = candidate_w
+                    provenance[u2][v2] = (u, v)
+
+    parent_contracted = _edmonds_max_parent(contracted, root_new)
+
+    # Expand the contracted solution back to the original vertex coordinates.
+    parent = best_u[:]
+    for v2 in range(1, k2):
+        u2 = parent_contracted[v2]
+        u_old, v_old = provenance[u2][v2]
+        if kind[v2][0] == "cycle":
+            cycle = kind[v2][1]
+            # The winning entering edge replaces the cycle edge into the entry
+            # member; every other internal cycle edge is retained.
+            parent[v_old] = u_old
+            for v in cycle:
+                if v != v_old:
+                    parent[v] = best_u[v]
+        else:
+            parent[v_old] = u_old
+    parent[root] = -1
+    return parent
+
+
+def _deptree_decode_sentence(scores, multi_root):
+    """
+    Decode one sentence from an ``n x n`` list of Python floats.
+
+    The matrix uses the dependency convention ``scores[head, child]`` with the
+    root-arc score of node ``m`` stored on the diagonal ``scores[m, m]``. A
+    virtual root vertex ``n`` supplies the root arcs ``n -> m``.
+
+    Returns ``parents`` of length ``n`` with ``parents[m]`` the head index
+    (``0..n-1``) or ``-1`` when ``m`` is a root (arc stored on the diagonal).
+    """
+    n = len(scores)
+    virtual_root = n
+
+    def build_weights(only_root=None):
+        weights = [[_NEG_INF] * (n + 1) for _ in range(n + 1)]
+        for m in range(n):
+            if only_root is None or only_root == m:
+                weights[virtual_root][m] = float(scores[m][m])
+            for h in range(n):
+                if h != m:
+                    weights[h][m] = float(scores[h][m])
+        return weights
+
+    def to_parents(parent_map):
+        parents = [-1] * n
+        for m in range(n):
+            u = parent_map[m]
+            parents[m] = -1 if u == virtual_root else u
+        return parents
+
+    if multi_root:
+        # Any number of virtual-root outgoing arcs (multiple roots) is allowed.
+        parent_map = _edmonds_max_parent(build_weights(), virtual_root)
+        return to_parents(parent_map)
+
+    # Exactly one root: force the single virtual-root edge to point at each
+    # candidate root in turn and keep the best arborescence. The candidate
+    # order makes ties deterministic (smallest root index wins).
+    best_key = None
+    best_parents = None
+    for root_candidate in range(n):
+        parent_map = _edmonds_max_parent(
+            build_weights(only_root=root_candidate), virtual_root
+        )
+        parents = to_parents(parent_map)
+        total = 0.0
+        for m, h in enumerate(parents):
+            if h == -1:
+                total += float(scores[m][m])
+            else:
+                total += float(scores[h][m])
+        key = (-total, root_candidate)
+        if best_key is None or key < best_key:
+            best_key = key
+            best_parents = parents
+    return best_parents
+
+
+def deptree_decode(arc_scores, multi_root=True, lengths=None):
+    """
+    Batch maximum-tree decoding for the non-projective dependency model.
+
+    Returns the globally highest-scoring dependency tree for every sentence,
+    using the Chu-Liu/Edmonds maximum spanning arborescence algorithm. The
+    score convention matches :func:`deptree_nonproj` and :class:`DepTree`:
+    ``arc_scores[b, h, m]`` is the score of arc ``h -> m`` and
+    ``arc_scores[b, m, m]`` is the score of the root arc ``ROOT -> m``.
+
+    Parameters:
+        arc_scores (tensor) : shape ``(B, N, N)`` arc scores with root scores
+            on the diagonal. Float32/float64 and any device are accepted; the
+            combinatorial optimization runs in double precision.
+        multi_root (bool) : if ``True`` any number of root arcs is permitted
+            (a multi-root dependency forest); if ``False`` each output tree has
+            exactly one root.
+        lengths (None, tensor or sequence) : number of valid nodes for each
+            batch element, shape ``(B,)``. Nodes with index ``>= lengths[b]``
+            are ignored entirely: no output arc touches them and padding
+            entries never influence the decode. Defaults to ``N`` for every
+            sentence.
+
+    Returns:
+        arcs (LongTensor) : shape ``(B, N, N)`` binary arc indicators in the
+            same arc representation as :meth:`DepTree.to_parts` (root arcs on
+            the diagonal). Each valid child has exactly one incoming arc and
+            the selected arcs form a valid rooted tree satisfying the root
+            constraint. Decoding is deterministic for tied scores and
+            invariant to batch reordering.
+    """
+    if arc_scores.dim() != 3:
+        raise ValueError(
+            "deptree_decode expects unlabeled arc_scores of shape (B, N, N); "
+            "got shape %s" % (tuple(arc_scores.shape),)
+        )
+    batch, n_max, n_max2 = arc_scores.shape
+    if n_max != n_max2:
+        raise ValueError("Non-square arc potentials: %s" % (tuple(arc_scores.shape),))
+
+    if lengths is None:
+        length_list = [n_max] * batch
+    else:
+        if not torch.is_tensor(lengths):
+            lengths = torch.as_tensor(lengths)
+        length_list = [int(x) for x in lengths.detach().cpu().reshape(-1).long().tolist()]
+    if len(length_list) != batch:
+        raise ValueError(
+            "lengths must have one entry per batch element (got %d lengths for "
+            "batch size %d)" % (len(length_list), batch)
+        )
+    for b, length in enumerate(length_list):
+        if length < 1 or length > n_max:
+            raise ValueError(
+                "lengths[%d]=%d is outside the valid range [1, N=%d]"
+                % (b, length, n_max)
+            )
+
+    # Run the optimization in float64 on CPU; results are discrete arcs, so the
+    # returned tensor lives on the input device with integer indicators.
+    scores_double = arc_scores.detach().double().cpu()
+    arcs = torch.zeros(batch, n_max, n_max, dtype=torch.long, device=arc_scores.device)
+
+    for b, length in enumerate(length_list):
+        sentence_scores = scores_double[b, :length, :length].tolist()
+        parents = _deptree_decode_sentence(sentence_scores, multi_root)
+        for child, head in enumerate(parents):
+            if head < 0:
+                # Root arc for `child` is represented on the diagonal.
+                arcs[b, child, child] = 1
+            else:
+                arcs[b, head, child] = 1
+    return arcs

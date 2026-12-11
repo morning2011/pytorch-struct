@@ -6,7 +6,7 @@ from .linearchain import LinearChain
 from .cky import CKY
 from .semimarkov import SemiMarkov
 from .alignment import Alignment
-from .deptree import DepTree, deptree_nonproj, deptree_part
+from .deptree import DepTree, deptree_nonproj, deptree_part, deptree_decode
 from .cky_crf import CKY_CRF
 from .semirings import (
     LogSemiring,
@@ -474,7 +474,8 @@ class NonProjectiveDependencyCRF(StructDistribution):
 
     Compact representation: N long tensor in [0, .. N] (indexing is +1)
 
-    Note: Does not currently implement argmax (Chiu-Liu) or sampling.
+    The optimal tree is decoded in batch with the Chu-Liu/Edmonds algorithm
+    (:func:`deptree_decode`); sampling is not currently implemented.
 
     """
 
@@ -508,14 +509,28 @@ class NonProjectiveDependencyCRF(StructDistribution):
         """
         return deptree_part(self.log_potentials, self.multiroot, self.lengths)
 
+    def decode(self):
+        """
+        Decode the globally optimal tree for every batch element with the
+        Chu-Liu/Edmonds algorithm.
+
+        Returns:
+            arcs (LongTensor) : ``batch_shape x N x N`` binary arc indicators
+                with root arcs on the diagonal (see :func:`deptree_decode`).
+        """
+        return deptree_decode(self.log_potentials, self.multiroot, self.lengths)
+
     @lazy_property
     def argmax(self):
         """
-        Use Chiu-Liu Algorithm. :math:`O(N^2)`
+        Use the Chu-Liu/Edmonds algorithm to return the optimal arc
+        representation, :math:`\\arg\\max_z p(z)`.
 
-        (Currently not implemented)
+        Returns:
+            argmax (*batch_shape x N x N*) binary arc indicators with root
+            arcs on the diagonal.
         """
-        pass
+        return self.decode()
 
     @lazy_property
     def entropy(self):
