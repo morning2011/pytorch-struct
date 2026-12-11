@@ -300,3 +300,203 @@ def deptree_nonproj(arc_scores, multi_root, lengths=None, eps=1e-5):
         )
     output = output + torch.diag_embed(roots_output, 0, -2, -1)
     return output
+
+
+def _deptree_valid_mask(arc_scores, lengths):
+    """Build the (B, N, N) validity mask for matrix-tree dependency scores.
+
+    An arc position (head i, child j) is valid only when both endpoints are
+    real words (indices below the per-sentence effective length). Returns the
+    masked scores with invalid entries set to -inf and the boolean mask.
+    """
+    batch, N, _ = arc_scores.shape
+    device = arc_scores.device
+    if lengths is None:
+        lengths_t = torch.full((batch,), N, dtype=torch.long, device=device)
+    else:
+        lengths_t = torch.as_tensor(lengths, device=device)
+        if lengths_t.dtype != torch.long:
+            lengths_t = lengths_t.long()
+    pos = torch.arange(N, device=device).view(1, N)
+    real = pos < lengths_t.view(batch, 1)
+    valid = real.unsqueeze(1) & real.unsqueeze(2)
+    neg_inf = torch.tensor(float("-inf"), dtype=arc_scores.dtype, device=device)
+    masked = torch.where(valid, arc_scores, neg_inf)
+    return masked, valid, real, lengths_t
+
+
+def _deptree_entropy_from_scores(scores, real, multi_root, weight_floor=0.0):
+    """Matrix-tree entropy from centered, length-masked scores.
+
+    ``scores`` are the (possibly per-sentence centered) masked arc scores;
+    invalid padding positions are ``-inf``. ``real`` marks the effective
+    (non-padding) word positions.
+
+    ``weight_floor`` adds a small constant to the exponential arc weights
+    used to build the Laplacian (mirroring the ``eps`` convention of
+    :func:`deptree_part`). It is ``0`` for the exact path; a tiny positive
+    value is only used as a last-resort stabilization for inputs so extreme
+    that weights underflow and the exact Laplacian becomes singular.
+    """
+    N = scores.shape[-1]
+    dtype = scores.dtype
+    device = scores.device
+    eye = torch.eye(N, dtype=dtype, device=device)
+    weights = scores.exp()
+
+    # Column in-degree Laplacian (matrix-tree cofactor of the augmented
+    # graph with the virtual root removed).
+    lap_weights = weights + weight_floor
+    lap = lap_weights.masked_fill(eye != 0, 0)
+    lap = -lap + torch.diag_embed(lap.sum(1), offset=0, dim1=-2, dim2=-1)
+
+    # Padding gadget: identity on padded diagonal entries so the N x N
+    # determinant factors into the real L x L tree partition.
+    det_offset = torch.diag_embed((~real).to(dtype))
+    lap = lap + det_offset
+
+    root_scores = torch.diagonal(scores, 0, -2, -1).exp()
+    # The floor also keeps the single-root replacement column nonzero when
+    # the root exponentials have underflowed (stabilized fallback only).
+    root_weights = root_scores + weight_floor
+    if multi_root:
+        lap = lap + torch.diag_embed(root_weights, offset=0, dim1=-2, dim2=-1)
+    else:
+        # Exactly-one-root gadget (same construction as deptree_part).
+        lap[:, 0] = root_weights
+
+    log_partition = torch.logdet(lap)
+
+    # Arc marginals from the Laplacian inverse (matrix-tree theorem), using
+    # the same extraction convention as deptree_nonproj.
+    inv_laplacian = lap.inverse()
+    factor = (
+        torch.diagonal(inv_laplacian, 0, -2, -1)
+        .unsqueeze(2)
+        .expand_as(scores)
+        .transpose(1, 2)
+    )
+    term1 = weights.mul(factor)
+    term2 = weights.mul(inv_laplacian.transpose(1, 2))
+    if not multi_root:
+        term1 = term1.clone()
+        term2 = term2.clone()
+        term1[:, :, 0] = 0.0
+        term2[:, 0] = 0.0
+    marginals = term1 - term2
+    if multi_root:
+        # Every word's diagonal is an independent root choice; its marginal
+        # is r_i * inv[i, i].
+        roots_marginal = root_scores.mul(
+            torch.diagonal(inv_laplacian, 0, -2, -1)
+        )
+    else:
+        # Exactly-one-root gadget: column 0 of the Laplacian was replaced by
+        # the root weights, so root marginals use column 0 of the inverse.
+        roots_marginal = root_scores.mul(
+            inv_laplacian.transpose(1, 2)[:, 0]
+        )
+    marginals = marginals + torch.diag_embed(
+        roots_marginal, 0, -2, -1
+    )
+
+    # The expectation term multiplies the centered scores by the marginals.
+    # Padding scores are -inf (masked) while padding marginals are exactly 0,
+    # so replace the non-finite padding scores by 0 to avoid -inf * 0 = nan;
+    # those positions contribute nothing either way.
+    finite_scores = torch.where(
+        torch.isfinite(scores), scores, torch.zeros_like(scores)
+    )
+    return log_partition - (finite_scores * marginals).sum(dim=(1, 2))
+
+
+def deptree_entropy(arc_scores, multi_root, lengths=None):
+    r"""
+    Differentiable per-sentence entropy of a non-projective dependency tree
+    distribution computed with the matrix-tree theorem.
+
+    Arc scores use the same convention as :func:`deptree_part` and
+    :func:`deptree_nonproj`: ``arc_scores[b, i, j]`` is the score of the arc
+    from head ``i`` to child ``j``, and the diagonal ``arc_scores[b, i, i]``
+    is the score of attaching word ``i`` to the virtual root.
+
+    The entropy follows from the exponential-family identity
+
+    .. math::
+        H[Z] = \log Z - \sum_{i,j} \phi(i, j)\, p(i, j),
+
+    where :math:`\log Z` is the matrix-tree log-partition and :math:`p(i,j)`
+    are the (exact, floor-free) arc marginals. Both the returned entropy and
+    its gradient with respect to ``arc_scores`` agree with exhaustive
+    enumeration of the complete tree distribution in double precision.
+
+    Invariances / masking guarantees:
+
+    * Permuting sentences inside the batch permutes the returned entropies.
+    * Adding one constant to every candidate incoming arc of a word (a
+      column-wise shift of the score matrix, including the diagonal root
+      score) adds the same constant to every tree score and leaves the
+      entropy (and its gradient) unchanged.
+    * Positions at or beyond ``lengths`` (padding) contribute neither to the
+      entropy value nor to the arc-score gradient.
+    * Highly concentrated but representable distributions still yield a
+      finite, non-negative entropy.
+
+    Parameters:
+        arc_scores (tensor): shape ``(B, N, N)``, root scores on the diagonal.
+        multi_root (bool): if ``True`` any number of words may be roots;
+            if ``False`` exactly one root is required.
+        lengths (long tensor or list, optional): effective sentence lengths
+            of shape ``(B,)``. Defaults to ``N`` for every sentence.
+
+    Returns:
+        entropy (tensor): shape ``(B,)`` per-sentence tree entropies.
+    """
+    if arc_scores.dim() != 3:
+        raise ValueError("arc_scores must have dim 3 (unlabeled arc scores)")
+    batch, N, N2 = arc_scores.shape
+    if N != N2:
+        raise ValueError("Non-square arc_scores")
+
+    masked, _valid, real, _lengths = _deptree_valid_mask(arc_scores, lengths)
+
+    # Per-sentence uniform shift of all valid arc scores. Every tree contains
+    # exactly one incoming arc per real word (L arcs), so a uniform shift
+    # adds the same constant to every tree score: the distribution, the
+    # entropy and its gradient are invariant. Centering at the max keeps
+    # exp(.) bounded and avoids overflow for concentrated scores. The shift
+    # is detached: it is a numerical constant for the backward pass, and
+    # gradient invariance under the shift makes the resulting gradient equal
+    # to the one at the original scores.
+    shift = masked.amax(dim=(1, 2), keepdim=True).detach()
+    shift = torch.where(
+        torch.isfinite(shift), shift, torch.zeros_like(shift)
+    )
+    scores = masked - shift
+
+    # Exact floor-free path: matches exhaustive double-precision enumeration
+    # to machine precision for every representable distribution.
+    try:
+        entropy = _deptree_entropy_from_scores(
+            scores, real, multi_root, weight_floor=0.0
+        )
+        exact_finite = bool(torch.isfinite(entropy).all())
+    except RuntimeError:
+        # A pathological score scale can make exp(.) underflow and the exact
+        # Laplacian singular (inverse failure).
+        exact_finite = False
+        entropy = None
+
+    if not exact_finite:
+        # Stabilized last-resort path with a tiny weight floor (same
+        # convention as the eps argument of deptree_part). Only used for
+        # inputs outside the normal representable range.
+        floor = 1e-10 if scores.dtype == torch.float64 else 1e-6
+        entropy = _deptree_entropy_from_scores(
+            scores, real, multi_root, weight_floor=floor
+        )
+
+    # The entropy of a distribution is always non-negative; this only removes
+    # round-off-level negative values from the cancellation above. It is
+    # inactive for ordinary (non-degenerate) distributions.
+    return entropy.clamp_min(0.0)

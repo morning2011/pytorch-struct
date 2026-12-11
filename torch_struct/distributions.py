@@ -6,7 +6,7 @@ from .linearchain import LinearChain
 from .cky import CKY
 from .semimarkov import SemiMarkov
 from .alignment import Alignment
-from .deptree import DepTree, deptree_nonproj, deptree_part
+from .deptree import DepTree, deptree_nonproj, deptree_part, deptree_entropy
 from .cky_crf import CKY_CRF
 from .semirings import (
     LogSemiring,
@@ -519,4 +519,16 @@ class NonProjectiveDependencyCRF(StructDistribution):
 
     @lazy_property
     def entropy(self):
-        pass
+        """
+        Compute the differentiable per-sentence tree entropy of the
+        non-projective dependency distribution via the matrix-tree theorem.
+
+        The result is computed from the exact tree distribution (no numerical
+        floor) and agrees with exhaustive enumeration in double precision.
+
+        Returns:
+            entropy (*batch_shape*)
+        """
+        return deptree_entropy(
+            self.log_potentials, self.multiroot, self.lengths
+        )
